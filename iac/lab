@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import fcntl
+import ipaddress
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timezone
+from time import monotonic, sleep
+
+
+IAC_DIR = Path(__file__).resolve().parent
+TERRAFORM_DIR = IAC_DIR / "terraform"
+TERRAFORM = ["terraform", f"-chdir={TERRAFORM_DIR}"]
+
+
+def run(command, *, capture=False):
+    return subprocess.run(
+        command, check=True, text=True, capture_output=capture,
+    ).stdout
+
+
+def provision(config, temporary_dir):
+    if not config.is_file():
+        raise RuntimeError(f"Terraform の設定ファイルがありません: {config}")
+
+    plan = temporary_dir / "lab.tfplan"
+    run([*TERRAFORM, "init", "-input=false"])
+    run([*TERRAFORM, "plan", "-input=false", f"-var-file={config}", f"-out={plan}"])
+
+    changes = json.loads(run([*TERRAFORM, "show", "-json", str(plan)], capture=True))
+    deletions = [
+        change["address"]
+        for change in changes.get("resource_changes", [])
+        if "delete" in change["change"]["actions"]
+    ]
+    if deletions:
+        raise RuntimeError(f"削除または置換を含むため中止します: {', '.join(deletions)}")
+
+    if input("表示された Terraform 計画を適用しますか [yes/N] ").strip() != "yes":
+        return False
+
+    run([*TERRAFORM, "apply", "-input=false", str(plan)])
+    return True
+
+
+def discover_inventory():
+    config = json.loads(run([*TERRAFORM, "output", "-json", "dhcp_inventory"], capture=True))
+    subnet = ipaddress.IPv4Network(config["subnet"])
+    if not 24 <= subnet.prefixlen <= 29:
+        raise RuntimeError("DHCP の探索範囲は /24〜/29 を指定してください。")
+
+    def canonical_mac(mac):
+        return ":".join(part.zfill(2) for part in mac.lower().split(":"))
+
+    if not all(re.fullmatch(r"(?:[\da-fA-F]{2}:){5}[\da-fA-F]{2}", mac or "")
+               for mac in config["mac_addresses"].values()):
+        raise RuntimeError("Terraform の出力から VM の MAC アドレスを取得できませんでした。")
+    targets = {canonical_mac(mac): name for name, mac in config["mac_addresses"].items()}
+    if len(targets) != 4:
+        raise RuntimeError("4台の異なる実験 VM の MAC アドレスが必要です。")
+
+    probe = str(next(subnet.hosts()))
+    if sys.platform == "darwin":
+        route = run(["route", "-n", "get", probe], capture=True)
+        match = re.search(r"^\s*interface: (\S+)", route, re.MULTILINE)
+        direct = "GATEWAY" not in route
+        neighbors = ["arp", "-an"]
+        pattern = r"\((\d+(?:\.\d+){3})\) at ([\da-fA-F:]+) on (\S+)"
+        ping_wait = "250"
+    else:
+        route = run(["ip", "-4", "route", "get", probe], capture=True)
+        match = re.search(r"\bdev (\S+)", route)
+        direct = " via " not in route
+        neighbors = ["ip", "-4", "neigh", "show"]
+        pattern = r"^(\d+(?:\.\d+){3}) dev (\S+) lladdr ([\da-fA-F:]+)"
+        ping_wait = "0.25"
+    if not match or not direct:
+        raise RuntimeError(f"DHCP の VM と同じ LAN に接続してください: {subnet}")
+    interface = match.group(1)
+
+    def trigger_arp(address):
+        try:
+            subprocess.run(
+                ["ping", "-n", "-c", "1", "-W", ping_wait, str(address)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2,
+            )
+        except subprocess.TimeoutExpired:
+            pass
+
+    deadline = monotonic() + 150
+    with ThreadPoolExecutor(max_workers=24) as pool:
+        while True:
+            hosts = {}
+            for address, second, third in re.findall(pattern, run(neighbors, capture=True), re.MULTILINE):
+                mac, device = (second, third) if sys.platform == "darwin" else (third, second)
+                mac = canonical_mac(mac)
+                if mac in targets and device == interface and ipaddress.IPv4Address(address) in subnet:
+                    name = targets[mac]
+                    hosts[name] = {
+                        "ansible_host": address,
+                        "ansible_user": "ubuntu",
+                        "ansible_ssh_common_args": (
+                            f"-o StrictHostKeyChecking=accept-new -o HostKeyAlias={name}-{mac.replace(':', '')}"
+                        ),
+                    }
+            if len(hosts) == len(targets):
+                return {"lab": {"hosts": hosts}, "launcher": {"hosts": {config["launcher"]: {}}}}
+            if monotonic() >= deadline:
+                missing = sorted(set(targets.values()) - hosts.keys())
+                raise RuntimeError(f"DHCP アドレスを特定できませんでした: {', '.join(missing)}")
+            list(pool.map(trigger_arp, subnet.hosts()))
+            sleep(2)
+
+
+def run_playbook(action, temporary_dir):
+    print("DHCP で割り当てられた VM のアドレスを確認しています。", flush=True)
+    inventory = discover_inventory()
+    inventory_file = temporary_dir / "inventory.json"
+    inventory_file.write_text(json.dumps(inventory), encoding="utf-8")
+
+    results_dir = IAC_DIR / "results"
+    results_dir.mkdir(exist_ok=True, mode=0o700)
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    playbook = IAC_DIR / "ansible" / f"{action}.yml"
+    command = ["ansible-playbook", "-i", str(inventory_file), str(playbook)]
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", prefix=f"{timestamp}-{action}-", suffix=".log",
+        dir=results_dir, delete=False,
+    ) as log:
+        print(f"実行ログ {log.name}", flush=True)
+        with subprocess.Popen(
+            command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        ) as process:
+            for line in process.stdout:
+                print(line, end="", flush=True)
+                log.write(line)
+                log.flush()
+            if process.wait() != 0:
+                raise subprocess.CalledProcessError(process.returncode, command)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="自宅 Proxmox の OpenMP・MPI 実験環境")
+    commands = parser.add_subparsers(dest="action", required=True)
+    setup = commands.add_parser("setup", help="VM の作成・設定と動作確認")
+    setup.add_argument("--config", type=Path, required=True, help="Terraform の変数ファイル")
+    commands.add_parser("check", help="構築済み VM の動作確認")
+    commands.add_parser("inventory", help="実行時の Ansible インベントリを JSON で出力")
+    args = parser.parse_args()
+
+    try:
+        tools = ["terraform", "ping"]
+        tools.extend(["arp", "route"] if sys.platform == "darwin" else ["ip"])
+        if args.action != "inventory":
+            tools.append("ansible-playbook")
+        for tool in tools:
+            if not shutil.which(tool):
+                raise RuntimeError(f"必要なコマンドが見つかりません: {tool}")
+
+        with (TERRAFORM_DIR / ".lab.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise RuntimeError("別の lab コマンドが実行中です。") from error
+
+            if args.action == "inventory":
+                print(json.dumps(discover_inventory(), indent=2))
+                return 0
+
+            with tempfile.TemporaryDirectory(prefix="openmp-lab-") as work_dir:
+                temporary_dir = Path(work_dir)
+                if args.action == "setup" and not provision(args.config.resolve(), temporary_dir):
+                    print("Terraform の適用を中止しました。")
+                    return 0
+                run_playbook(args.action, temporary_dir)
+    except subprocess.CalledProcessError as error:
+        if error.stderr:
+            print(error.stderr.rstrip(), file=sys.stderr)
+        print(f"{error.cmd[0]} が失敗しました（終了コード {error.returncode}）。", file=sys.stderr)
+        return 1
+    except (EOFError, OSError, RuntimeError, ValueError) as error:
+        print(f"{error or '入力が終了したため中止しました。'}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\n中断しました。", file=sys.stderr)
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

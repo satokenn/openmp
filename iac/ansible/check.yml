@@ -1,0 +1,198 @@
+---
+- name: OpenMP と MPI の確認プログラムをビルドする
+  hosts: lab
+  any_errors_fatal: true
+  gather_subset: ['!all', '!min', user, distribution]
+  vars:
+    mpi_key: .ssh/openmp-lab-ed25519
+    check_dir: "{{ ansible_facts.user_dir }}/.local/share/openmp-lab"
+  tasks:
+    - name: 接続先が実験 VM であることを確認する
+      ansible.builtin.command: hostname -s
+      register: guest_hostname
+      changed_when: false
+      failed_when: guest_hostname.rc != 0 or guest_hostname.stdout != inventory_hostname
+
+    - name: SSH 用ディレクトリを用意する
+      ansible.builtin.file:
+        path: ~/.ssh
+        state: directory
+        mode: '0700'
+
+    - name: MPI 起動用の鍵を各 VM で生成する
+      ansible.builtin.command:
+        argv: [ssh-keygen, -q, -t, ed25519, -N, '', -f, "{{ mpi_key }}"]
+        creates: "{{ mpi_key }}"
+
+    - name: MPI 起動用の公開鍵を取得する
+      ansible.builtin.slurp:
+        src: "{{ mpi_key }}.pub"
+      register: mpi_public_key
+
+    - name: 認証済み SSH 接続を通じてホスト公開鍵を取得する
+      ansible.builtin.slurp:
+        src: /etc/ssh/ssh_host_ed25519_key.pub
+      register: mpi_host_key
+
+    - name: 実験 VM の公開鍵でログインを許可する
+      ansible.builtin.blockinfile:
+        path: ~/.ssh/authorized_keys
+        create: true
+        mode: '0600'
+        marker: '# {mark} OPENMP LAB MPI'
+        block: |
+          {% for host in groups.lab if host != inventory_hostname %}
+          restrict,from="{{ hostvars[host].ansible_host }}" {{ hostvars[host].mpi_public_key.content | b64decode | trim }}
+          {% endfor %}
+
+    - name: 実験 VM のホスト公開鍵を登録する
+      ansible.builtin.copy:
+        dest: ~/.ssh/known_hosts_openmp_lab
+        mode: '0600'
+        content: |
+          {% for host in groups.lab %}
+          {{ hostvars[host].ansible_host }} {{ hostvars[host].mpi_host_key.content | b64decode | trim }}
+          {% endfor %}
+
+    - name: MPI 起動時に使う鍵と検証方法を指定する
+      ansible.builtin.blockinfile:
+        path: ~/.ssh/config
+        create: true
+        mode: '0600'
+        insertbefore: BOF
+        marker: '# {mark} OPENMP LAB MPI'
+        block: |
+          Host {{ groups.lab | map('extract', hostvars, 'ansible_host') | join(' ') }}
+              IdentityFile ~/{{ mpi_key }}
+              IdentitiesOnly yes
+              UserKnownHostsFile ~/.ssh/known_hosts_openmp_lab
+              StrictHostKeyChecking yes
+              HostKeyAlgorithms ssh-ed25519
+              BatchMode yes
+          Host *
+
+    - name: VM 間の非対話 SSH を確認する
+      ansible.builtin.command:
+        argv: [ssh, -o, ConnectTimeout=10, "{{ hostvars[item].ansible_host }}", /usr/bin/true]
+      loop: "{{ groups.lab | difference([inventory_hostname]) | sort }}"
+      changed_when: false
+
+    - name: 作業ディレクトリを用意する
+      ansible.builtin.file:
+        path: "{{ check_dir }}"
+        state: directory
+        mode: '0755'
+
+    - name: 確認プログラムのソースを配置する
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../src/{{ item }}.c"
+        dest: "{{ check_dir }}/{{ item }}.c"
+        mode: '0644'
+      loop: [check_openmp, check_mpi]
+
+    - name: OpenMP 確認プログラムをコンパイルする
+      ansible.builtin.command:
+        argv: [gcc, -O2, -Wall, -Wextra, -std=c11, -fopenmp, check_openmp.c, -o, check_openmp]
+        chdir: "{{ check_dir }}"
+      changed_when: false
+
+    - name: MPI 確認プログラムをコンパイルする
+      ansible.builtin.command:
+        argv: [mpicc, -O2, -Wall, -Wextra, -std=c11, check_mpi.c, -o, check_mpi]
+        chdir: "{{ check_dir }}"
+      changed_when: false
+
+    - name: ゲスト CPU 数を確認する
+      ansible.builtin.command: nproc
+      register: guest_cpus
+      changed_when: false
+      failed_when: guest_cpus.rc != 0 or guest_cpus.stdout | int < 8
+
+    - name: コンパイラと MPI のパッケージ版を取得する
+      ansible.builtin.command:
+        argv: [dpkg-query, -W, gcc, libgomp1, libopenmpi-dev, openmpi-bin]
+      register: toolchain
+      changed_when: false
+
+    - name: 全 VM のパッケージ版がそろっていることを確認する
+      ansible.builtin.assert:
+        that: toolchain.stdout == hostvars[groups.launcher[0]].toolchain.stdout
+        fail_msg: 実験 VM 間で GCC または Open MPI のパッケージ版が異なります。
+
+    - name: 環境情報を記録する
+      ansible.builtin.debug:
+        msg:
+          os: "{{ ansible_facts.distribution }} {{ ansible_facts.distribution_version }}"
+          guest_cpus: "{{ guest_cpus.stdout }}"
+          packages: "{{ toolchain.stdout_lines }}"
+
+- name: 起点 VM から並列処理を実行する
+  hosts: launcher
+  gather_subset: ['!all', '!min', user]
+  vars:
+    check_dir: "{{ ansible_facts.user_dir }}/.local/share/openmp-lab"
+    mpi_placements:
+      - {nodes: 1, ranks_per_node: 8}
+      - {nodes: 2, ranks_per_node: 4}
+      - {nodes: 4, ranks_per_node: 2}
+  tasks:
+    - name: OpenMP の8スレッド実行と計算結果を確認する
+      ansible.builtin.command: ./check_openmp
+      args:
+        chdir: "{{ check_dir }}"
+      environment:
+        OMP_NUM_THREADS: '8'
+        OMP_DYNAMIC: 'FALSE'
+      register: openmp_result
+      changed_when: false
+
+    - name: OpenMP の実行結果を記録する
+      ansible.builtin.debug:
+        var: openmp_result.stdout_lines
+
+    - name: MPI の3配置で8ランクの通信と計算結果を確認する
+      vars:
+        selected_hosts: "{{ (groups.lab | sort)[:item.nodes] }}"
+        hosts_with_slots: >-
+          {{ selected_hosts | map('extract', hostvars, 'ansible_host')
+             | join(':' ~ item.ranks_per_node ~ ',') }}:{{ item.ranks_per_node }}
+      ansible.builtin.command:
+        argv:
+          - timeout
+          - --kill-after=10
+          - '120'
+          - mpirun
+          - --nooversubscribe
+          - --host
+          - "{{ hosts_with_slots }}"
+          - --map-by
+          - "ppr:{{ item.ranks_per_node }}:node"
+          - --bind-to
+          - core
+          - -np
+          - '8'
+          - "{{ check_dir }}/check_mpi"
+      environment:
+        OMP_NUM_THREADS: '1'
+      register: mpi_results
+      changed_when: false
+      loop: "{{ mpi_placements }}"
+      loop_control:
+        label: "{{ item.nodes }} VM × {{ item.ranks_per_node }} ranks"
+
+    - name: MPI の各ランクのホスト名を記録する
+      ansible.builtin.debug:
+        msg: "{{ item.stdout_lines }}"
+      loop: "{{ mpi_results.results }}"
+      loop_control:
+        label: "{{ item.item.nodes }} VM × {{ item.item.ranks_per_node }} ranks"
+
+    - name: MPI の実際の配置を指定値と照合する
+      vars:
+        expected_hosts: "{{ (groups.lab | sort)[:item.item.nodes] * item.item.ranks_per_node }}"
+      ansible.builtin.assert:
+        that: (item.stdout_lines | map('split') | map('last') | sort) == (expected_hosts | sort)
+        fail_msg: "配置 {{ item.item }} の実行結果が一致しません。{{ item.stdout_lines }}"
+      loop: "{{ mpi_results.results }}"
+      loop_control:
+        label: "{{ item.item.nodes }} VM × {{ item.item.ranks_per_node }} ranks"

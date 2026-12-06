@@ -1,0 +1,45 @@
+---
+- name: 実験 VM を構成する
+  hosts: lab
+  any_errors_fatal: true
+  gather_facts: false
+  tasks:
+    - name: SSH 接続を待つ
+      ansible.builtin.wait_for_connection:
+        timeout: 300
+
+    - name: Cloud-Init の完了を待つ
+      ansible.builtin.command:
+        argv: [timeout, '900', cloud-init, status, --wait, --format=json]
+      register: cloud_init_status
+      changed_when: false
+      failed_when: >-
+        cloud_init_status.rc not in [0, 2] or
+        (cloud_init_status.stdout | from_json).status != 'done' or
+        (cloud_init_status.stdout | from_json).errors | length > 0
+
+    - name: Cloud-Init の回復可能な警告を記録する
+      ansible.builtin.debug:
+        msg: "{{ (cloud_init_status.stdout | from_json).recoverable_errors | default({}) }}"
+      when: cloud_init_status.rc == 2
+
+    - name: 接続先が実験 VM であることを確認する
+      ansible.builtin.command: hostname -s
+      register: guest_hostname
+      changed_when: false
+      failed_when: guest_hostname.rc != 0 or guest_hostname.stdout != inventory_hostname
+
+    - name: 実験用パッケージをインストールする
+      become: true
+      ansible.builtin.apt:
+        name:
+          - gcc
+          - libc6-dev
+          - libopenmpi-dev
+          - make
+          - openmpi-bin
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+- ansible.builtin.import_playbook: check.yml

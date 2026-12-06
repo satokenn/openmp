@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""構築済みの実験 VM に課題コードを配置し、検証と性能測定を実行する。"""
+import argparse
+from collections import Counter
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+from statistics import median
+import subprocess
+import sys
+
+IAC_DIR = Path(__file__).resolve().parent
+TASKS = {
+    1: "task1_matmul_omp",
+    2: "task2_matmul_mpi",
+    3: "task3_matmul_mpi_ring",
+    4: "task4_jacobi_omp",
+    5: "task5_jacobi_mpi",
+}
+MPI_TASKS = {2, 3, 5}
+PLACEMENTS = [(1, p) for p in (1, 2, 4, 6, 8)] + [(2, 4), (4, 2)]
+TIMING = re.compile(r"^N=(\d+) P=(\d+) seconds=(\d+(?:\.\d+)?)(?: iterations=(\d+))?", re.M)
+
+
+def run():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ref", required=True, help="ビルドする Git の参照名またはコミット")
+    parser.add_argument("--matrix-size", type=int, required=True)
+    parser.add_argument("--jacobi-size", type=int, required=True)
+    parser.add_argument("--repetitions", type=int, required=True)
+    parser.add_argument("--results", required=True, type=Path)
+    args = parser.parse_args()
+    if any(size < 24 or size % 24 for size in (args.matrix_size, args.jacobi_size)):
+        parser.error("問題サイズは24の正の倍数を指定してください。")
+    if args.repetitions < 2:
+        parser.error("測定回数は2回以上を指定してください。")
+
+    revision = subprocess.check_output(
+        ["git", "rev-parse", "--verify", f"{args.ref}^{{commit}}"], cwd=IAC_DIR.parent, text=True,
+    ).strip()
+    sources = subprocess.check_output(
+        ["git", "archive", revision, "Makefile", "src"], cwd=IAC_DIR.parent,
+    )
+    inventory = json.loads(subprocess.check_output([IAC_DIR / "lab", "inventory"], text=True))
+    launcher, = inventory["launcher"]["hosts"]
+    hosts = inventory["lab"]["hosts"]
+    node_order = [launcher] + sorted(hosts.keys() - {launcher})
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    workspace = f"/home/ubuntu/.local/share/openmp-lab/benchmark-{revision[:8]}-{run_id}"
+    config = {
+        "revision": revision, "matrix_size": args.matrix_size, "jacobi_size": args.jacobi_size,
+        "repetitions": args.repetitions, "warmups": 1, "correctness_size": 72,
+        "controller_start_utc": run_id, "workspace": workspace,
+        "node_order": node_order,
+    }
+    os.umask(0o077)
+    args.results.mkdir(parents=True, exist_ok=True)
+    with (args.results / "conditions.json").open("x", encoding="utf-8") as file:
+        json.dump(config, file, ensure_ascii=False, indent=2)
+        print(file=file)
+
+    key = os.environ.get("ANSIBLE_PRIVATE_KEY_FILE")
+    with (args.results / "commands.jsonl").open("x", encoding="utf-8", buffering=1) as log, \
+         (args.results / "timings.jsonl").open("x", encoding="utf-8", buffering=1) as timings:
+
+        def on_node(node, argv, *, stdin=None, phase):
+            spec = hosts[node]
+            target = f'{spec["ansible_user"]}@{spec["ansible_host"]}'
+            ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+            ssh += shlex.split(spec["ansible_ssh_common_args"].replace("accept-new", "yes"))
+            if key:
+                ssh += ["-o", "IdentitiesOnly=yes", "-i", os.path.expanduser(key)]
+            remote = shlex.join(["timeout", "--kill-after=10", "180", *argv])
+            record = {"phase": phase, "node": node, "command": remote,
+                      "time_utc": datetime.now(timezone.utc).isoformat()}
+            result = subprocess.run([*ssh, target, remote], input=stdin, capture_output=True, timeout=205)
+            record.update(
+                status=result.returncode, stdout=result.stdout.decode(errors="replace"),
+                stderr=result.stderr.decode(errors="replace"),
+            )
+            print(json.dumps(record, ensure_ascii=False), file=log)
+            if result.returncode:
+                raise RuntimeError(f"{phase} が失敗しました ({node})。詳細は {args.results / 'commands.jsonl'}")
+            return record["stdout"]
+
+        for node in node_order:
+            on_node(node, ["mkdir", "-p", workspace], phase="prepare")
+            on_node(node, ["tar", "-x", "-C", workspace], stdin=sources, phase="distribute")
+            on_node(node, ["make", "-C", workspace, "CC=gcc", "MPICC=mpicc",
+                           "CFLAGS=-O2 -Wall -Wextra -Werror -std=c11"], phase="build")
+            for argv in (["lscpu"], ["free", "-h"], ["uname", "-sr"], ["gcc", "--version"],
+                         ["mpirun", "--version"], ["ip", "-brief", "link"], ["uptime"]):
+                on_node(node, argv, phase="environment-before")
+
+        def mpi_command(n, ranks):
+            slots = ",".join(f'{hosts[node]["ansible_host"]}:{ranks}' for node in node_order[:n])
+            return ["env", "OMP_NUM_THREADS=1", "mpirun", "--nooversubscribe", "--host", slots,
+                    "--map-by", f"ppr:{ranks}:node", "--bind-to", "core", "-np", str(n * ranks)]
+
+        for n, ranks in PLACEMENTS:
+            observed = on_node(launcher, [*mpi_command(n, ranks), "/bin/hostname"], phase="rank-placement")
+            expected = Counter({node: ranks for node in node_order[:n]})
+            if Counter(observed.splitlines()) != expected:
+                raise RuntimeError(f"MPI のランク配置が一致しません ({n} 台 × {ranks})。")
+
+        def scenario(task, n, ranks, size, phase, iteration=None):
+            executable = f"{workspace}/build/{TASKS[task]}"
+            command = mpi_command(n, ranks) if task in MPI_TASKS else [
+                "env", f"OMP_NUM_THREADS={ranks}", "OMP_DYNAMIC=FALSE",
+                "OMP_PROC_BIND=close", "OMP_PLACES=cores",
+            ]
+            command.extend([executable, str(size)])
+            if phase == "correctness":
+                command.append("--check")
+            stdout = on_node(launcher, command, phase=phase)
+            matches = TIMING.findall(stdout)
+            if len(matches) != 1 or tuple(map(int, matches[0][:2])) != (size, n * ranks):
+                raise RuntimeError(f"課題{task}の出力から問題サイズと並列数を確認できません。")
+            if phase == "correctness" and "check=PASS" not in stdout:
+                raise RuntimeError(f"課題{task}の逐次版比較に失敗しました。")
+            seconds = float(matches[0][2])
+            iterations = int(matches[0][3]) if matches[0][3] else None
+            if seconds <= 0 or (task in (4, 5) and iterations is None):
+                raise RuntimeError(f"課題{task}の計測値が不正です。")
+            if iteration is not None:
+                row = {"task": task, "size": size, "nodes": n, "ranks_per_node": ranks,
+                       "parallelism": n * ranks, "round": iteration, "seconds": seconds,
+                       "iterations": iterations}
+                print(json.dumps(row), file=timings)
+                rows.append(row)
+
+        def placements(task):
+            return PLACEMENTS if task in MPI_TASKS else PLACEMENTS[:5]
+
+        for task in TASKS:
+            for n, ranks in placements(task):
+                scenario(task, n, ranks, 72, "correctness")
+        print("課題1〜5の逐次版比較に合格しました。", flush=True)
+
+        cases = [
+            (task, n, ranks, args.matrix_size if task in (1, 2) else args.jacobi_size)
+            for task in (1, 2, 4, 5) for n, ranks in placements(task)
+        ]
+        rows = []
+        for case in cases:
+            scenario(*case, "warmup")
+        for iteration in range(1, args.repetitions + 1):
+            offset = iteration - 1
+            for index in range(len(cases)):
+                scenario(*cases[(index + offset) % len(cases)], "measurement", iteration)
+            print(f"本測定 {iteration}/{args.repetitions} 回目が完了しました。", flush=True)
+        for node in node_order:
+            on_node(node, ["uptime"], phase="environment-after")
+
+    for task in (4, 5):
+        if len({row["iterations"] for row in rows if row["task"] == task}) != 1:
+            raise RuntimeError(f"課題{task}の反復回数が測定条件間で一致しません。")
+
+    medians = {case[:3]: median([row["seconds"] for row in rows
+                                 if (row["task"], row["nodes"], row["ranks_per_node"]) == case[:3]])
+               for case in cases}
+    with (args.results / "summary.json").open("x", encoding="utf-8") as output:
+        summary = []
+        for task, n, ranks, size in cases:
+            parallelism = n * ranks
+            representative = medians[task, n, ranks]
+            speedup = medians[task, 1, 1] / representative
+            summary.append({"task": task, "size": size, "nodes": n, "ranks_per_node": ranks,
+                            "parallelism": parallelism, "median_seconds": representative,
+                            "speedup": speedup, "efficiency": speedup / parallelism})
+        json.dump(summary, output, ensure_ascii=False, indent=2)
+        print(file=output)
+
+
+if __name__ == "__main__":
+    try:
+        run()
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
+        print(f"実験を中止しました。{error}", file=sys.stderr)
+        sys.exit(1)

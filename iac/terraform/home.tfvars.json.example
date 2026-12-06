@@ -1,0 +1,7 @@
+{
+  "vm_ids": [],
+  "memory_mib": null,
+  "disk_gib": null,
+  "ssh_public_key": "",
+  "dhcp_subnet": "192.0.2.0/24"
+}
