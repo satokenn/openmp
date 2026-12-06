@@ -1,0 +1,9 @@
+/terraform/.terraform/
+/terraform/*.tfstate*
+/terraform/*.tfplan
+/terraform/*.tfvars
+/terraform/*.tfvars.json
+/terraform/.terraform.tfstate.lock.info
+/terraform/.lab.lock
+/ansible/inventory.json
+/results/
